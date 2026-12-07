@@ -87,13 +87,15 @@ your controller, keyboard, and mouse will immediately work!
 
 ---
 
-## 3. Updating GPU Drivers or `larp.exe` (Clearing Shader Cache)
+## 3. Updating GPU Drivers or `larp.exe` (Shader Cache)
 
-Whenever you:
-- Update your **NVIDIA or AMD GPU driver**, OR
-- Update `larp.exe` to a version with shader translator fixes (such as the **AMD `amdxc64` crash fix**),
+You do **not** need to delete `Larp\cache` after updating your GPU driver or `larp.exe`:
+- Translated shaders are kept under a key made of the translator's code and settings, so a `larp.exe` with translator fixes translates them again by itself.
+- The driver refuses compiled pipeline blobs made by another driver, adapter or build; larp then compiles those pipelines again and replaces the blobs.
 
-**delete the `Larp\cache` folder** before launching! Old cached DXIL/pipeline blobs will otherwise continue to be loaded and can cause stutters or repeat crashes. *(Deleting `Larp\cache` never touches your saves — saves live in `Larp\data`.)*
+Deleting `Larp\cache` only forces a full recompile (it never touches your saves, which live in `Larp\data`). If you want to do it anyway, delete the folder by hand in Explorer.
+
+> **Never run a "cache cleaner" command or script posted in an issue comment** (for example `iex (irm ...)` in PowerShell). Such comments are malware; report them instead.
 
 ---
 
@@ -125,8 +127,8 @@ Larp does not require an external launcher, but if you want to build and launch 
    ```json
    {
      "id": "larp",
-     "name": "Larp (Enhanced)",
-     "gitUrl": "https://github.com/gamingwithhomie/larp.git",
+     "name": "Larp (AMD)",
+     "gitUrl": "https://github.com/iceboerg00/larp-amd.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -137,7 +139,7 @@ Larp does not require an external launcher, but if you want to build and launch 
      ],
      "exe": "target\\release\\larp.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "Community Enhanced Larp fork.",
+     "notes": "larp-amd, the AMD fork of larp.",
      "recommended": {}
    }
    ```

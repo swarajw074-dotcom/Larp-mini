@@ -55,7 +55,7 @@ Two possibilities:
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
   - Ensure the game and `Larp\cache` are on an **NVMe SSD** (not an HDD).
-  - After updating GPU drivers, delete `Larp\cache` once so pipelines rebuild cleanly for the new driver.
+  - After updating GPU drivers there is no need to delete `Larp\cache`: pipelines made by another driver are refused and rebuilt by themselves, while deleting the folder recompiles everything.
 
 ---
 
@@ -72,5 +72,5 @@ Yes — once unpacked, both contain the same Xbox Series `game_scarlett_master.e
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
-- The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
+- The upstream [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
