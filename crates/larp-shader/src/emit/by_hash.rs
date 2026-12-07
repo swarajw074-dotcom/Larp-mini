@@ -538,6 +538,52 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
+/// The by-hash rules that apply to the program in `container`, named, for logs (a refused host
+/// pipeline names them): the same lookups as [`rules_for`]. Empty where none applies.
+pub fn rule_names(container: &[u8]) -> Vec<String> {
+    let Ok(c) = Container::parse(container) else {
+        return Vec::new();
+    };
+    let h = hash(&c);
+    let mut names = Vec::new();
+    if super::translated_program(&c).is_ok_and(|p| code_rules(&p.code).next().is_some()) {
+        names.push("code".to_owned());
+    }
+    if rules(&c) != Rules::default() {
+        names.push("rules".to_owned());
+    }
+    if let Some(rule) = rule_of(h) {
+        names.push(format!("whole={rule:?}"));
+    }
+    let l = lowering_of(h);
+    for (on, name) in [
+        (l.alike, "alike"),
+        (l.halves, "half_wave_lds"),
+        (l.batch, "batched_lane_reads"),
+        (l.counted, "counted_views"),
+        (l.chosen_samplers, "chosen_samplers"),
+        (l.ordered_views, "ordered_views"),
+        (l.exchanged_adds, "exchanged_adds"),
+    ] {
+        if on {
+            names.push(name.to_owned());
+        }
+    }
+    if let Some(dwords) = l.own_barriers {
+        names.push(format!("own_barriers={dwords}"));
+    }
+    if let Some((user_data, dword)) = l.uint_buffer {
+        names.push(format!("uint_buffer=user_data {user_data} dword {dword}"));
+    }
+    if idle_lds_reads_of(h) {
+        names.push("idle_lds_reads".to_owned());
+    }
+    if stripped_gone_of(h) {
+        names.push("stripped_gone".to_owned());
+    }
+    names
+}
+
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
 pub(super) struct Feed(blake3::Hasher);

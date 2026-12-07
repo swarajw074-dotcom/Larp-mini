@@ -603,8 +603,112 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+/// Title threads' waits for pipelines since the last frame line
+/// ([`wait_line`]): the frame line's averages do not say whether a frame
+/// stood for a pipeline, nor which wait did not keep to the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitWindow {
+    /// Waits, and their time added up (threads added up).
+    waits: u64,
+    total: Duration,
+    /// Of them: those through [`wait_for`], with no limit (compute
+    /// pipelines and one-time work, [`Pending::lasting`], where the title's
+    /// watchdog is fed), and those that outlasted the frame's budget by
+    /// more than the timer's slack ([`OVER_SLACK`]).
+    unbounded: u64,
+    over_budget: u64,
+    longest: Duration,
+    /// The frame of the last wait and that frame's waits added up so far;
+    /// the most one frame of the window waited.
+    frame: u64,
+    frame_total: Duration,
+    worst_frame: Duration,
+}
+
+/// What a wait may outlast the budget by and not be counted over it: a
+/// timed wait ends a timer tick late (the runtime asks for 1 ms ticks).
+const OVER_SLACK: Duration = Duration::from_millis(1);
+
+impl WaitWindow {
+    const fn new() -> Self {
+        WaitWindow {
+            waits: 0,
+            total: Duration::ZERO,
+            unbounded: 0,
+            over_budget: 0,
+            longest: Duration::ZERO,
+            frame: 0,
+            frame_total: Duration::ZERO,
+            worst_frame: Duration::ZERO,
+        }
+    }
+
+    /// A title thread waited `waited` in `frame` (`unbounded`: through
+    /// [`wait_for`]), against a frame's budget of `budget`.
+    fn note(&mut self, frame: u64, waited: Duration, budget: Duration, unbounded: bool) {
+        self.waits += 1;
+        self.total += waited;
+        self.unbounded += u64::from(unbounded);
+        self.over_budget += u64::from(waited > budget + OVER_SLACK);
+        self.longest = self.longest.max(waited);
+        if self.frame != frame {
+            (self.frame, self.frame_total) = (frame, Duration::ZERO);
+        }
+        self.frame_total += waited;
+        self.worst_frame = self.worst_frame.max(self.frame_total);
+    }
+}
+
+static WAITS: Mutex<WaitWindow> = Mutex::new(WaitWindow::new());
+
+/// A frame's budget of waiting for pipelines: `LARP_PIPELINE_WAIT_MS` (for
+/// graphics pipelines whose loss does not last) where set, else the
+/// default path's ([`WAIT_BUDGET`]).
+fn frame_budget() -> Duration {
+    pipeline_wait_budget().unwrap_or(WAIT_BUDGET)
+}
+
+/// Counts a title thread's wait for a pipeline ([`WaitWindow::note`]).
+fn note_wait(frame: u64, waited: Duration, unbounded: bool) {
+    let budget = frame_budget();
+    WAITS.lock().unwrap_or_else(|e| e.into_inner()).note(frame, waited, budget, unbounded);
+}
+
+/// The frame line's companion, every 5 s: title threads' waits for
+/// pipelines since the last one (all zero says no frame stood for one).
+pub(crate) fn wait_line() {
+    /// When the last line was said, and the frame then.
+    static SINCE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let window = std::mem::replace(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()), WaitWindow::new());
+    let now = (Instant::now(), crate::frame::current());
+    let span = match SINCE.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+        Some((at, frame)) => format!(
+            "over the last {:.1} s ({} frames)",
+            now.0.duration_since(at).as_secs_f64(),
+            now.1.saturating_sub(frame)
+        ),
+        None => "since the start".to_owned(),
+    };
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    tracing::info!(
+        "pipelines: title threads waited for pipelines {:.1} ms in {} waits {span} (threads added up); {} of them with \
+         no limit (compute pipelines and one-time work), {} longer than the frame's budget of {:.0} ms{}; the longest \
+         {:.1} ms, the most in one frame {:.1} ms",
+        ms(window.total),
+        window.waits,
+        window.unbounded,
+        window.over_budget,
+        ms(frame_budget()),
+        if pipeline_wait_budget().is_some() { " (LARP_PIPELINE_WAIT_MS)" } else { "" },
+        ms(window.longest),
+        ms(window.worst_frame),
+    );
+}
+
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// graphics pipelines whose loss does not last (`!Pending::lasting`: every
+/// compute pipeline and the one-time bake draws are lasting, and wait as
+/// without it, [`ready`]). Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -612,7 +716,7 @@ fn pipeline_wait_budget() -> Option<Duration> {
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS), shared by the                  title's threads, after which a draw is dropped for the frame; compute pipelines and one-time draws are                  not under it and wait as without it"
             );
         }
         budget
@@ -761,6 +865,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    note_wait(frame, waited, true);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
@@ -1060,7 +1165,9 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         bump(p);
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let took = started.elapsed();
+    note_wait(frame, took, false);
+    let waited = took.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1462,7 +1569,9 @@ fn run_with_frame_budget(
     }
     let started = Instant::now();
     f(left);
-    let waited = started.elapsed().min(left);
+    let took = started.elapsed();
+    note_wait(frame, took, false);
+    let waited = took.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -1925,6 +2034,57 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn wait_window_counts_waits_over_the_budget_and_the_worst_frame() {
+        let ms = Duration::from_millis;
+        let us = Duration::from_micros;
+        let budget = ms(8);
+        let mut w = WaitWindow::new();
+        w.note(10, ms(3), budget, false);
+        // The whole budget, ended a timer tick late: not over it.
+        w.note(10, budget + OVER_SLACK, budget, false);
+        w.note(11, ms(2), budget, false);
+        // A wait with no limit (compute, one-time work) past the budget.
+        w.note(12, ms(40), budget, true);
+        w.note(12, budget + OVER_SLACK + us(1), budget, false);
+        assert_eq!(w.waits, 5);
+        assert_eq!(w.total, ms(3 + 9 + 2 + 40 + 9) + us(1));
+        assert_eq!(w.unbounded, 1);
+        assert_eq!(w.over_budget, 2);
+        assert_eq!(w.longest, ms(40));
+        assert_eq!(w.worst_frame, ms(49) + us(1));
+        // A wait of another frame starts that frame's sum anew.
+        w.note(11, ms(1), budget, false);
+        assert_eq!(w.frame_total, ms(1));
+        assert_eq!(w.worst_frame, ms(49) + us(1));
+        // Taken by the line, the window starts empty.
+        let taken = std::mem::replace(&mut w, WaitWindow::new());
+        assert_eq!(taken.waits, 6);
+        assert_eq!(w, WaitWindow::new());
+    }
+
+    #[test]
+    fn a_frames_budget_is_shared_by_its_waits_and_given_back() {
+        let ms = Duration::from_millis;
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let budget = ms(8);
+        // A wait takes what is left of its frame's budget: a second one
+        // while the first is under way (another thread) has none.
+        let mut inner_ran = false;
+        run_with_frame_budget(&spent, budget, 1, |left| {
+            assert_eq!(left, budget);
+            run_with_frame_budget(&spent, budget, 1, |_| inner_ran = true);
+        });
+        assert!(!inner_ran);
+        // What the first did not use was given back.
+        run_with_frame_budget(&spent, budget, 1, |left| assert!(left > ms(7)));
+        // The next frame has a budget of its own.
+        spent.lock().unwrap().1 = budget;
+        let mut next = Duration::ZERO;
+        run_with_frame_budget(&spent, budget, 2, |left| next = left);
+        assert_eq!(next, budget);
     }
 
     #[test]

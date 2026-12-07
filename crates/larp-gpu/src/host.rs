@@ -13024,7 +13024,11 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        // The share of the second the card had work of ours queued: the
+        // frame line's measure of the card (the submitting thread's waits
+        // for it are not one while submissions are sent ahead).
+        let card_busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(card_busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -13189,12 +13193,18 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            // `gpu` is the submitting thread's time standing at a wait for
+            // the card, not the card's time on the frame: with submissions
+            // sent ahead it is about 0 whatever the card does. The card's
+            // share is `card_busy` (`LARP_CARD_TIMES` sums its time).
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 waiting for the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB; the GPU had work of ours queued \
+                 {card_busy:.0}% of the time), {draws:.0} draws/frame; dropped per frame: {dropped:.0} without a host \
+                 pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::pipeline::wait_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

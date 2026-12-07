@@ -787,7 +787,21 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                    // One line per refused pipeline (the answer is kept, `make.rs`): what the
+                    // runtime and the driver judged.
+                    let cs = stages[0].0;
+                    let t = translation(cs, false);
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        rules = %cs.rules_named(),
+                        replaced = t.is_some_and(|t| t.replaced),
+                        console_threads = ?t.and_then(|t| t.threads),
+                        dxil = %t.map_or_else(|| "none".to_owned(), |t| compute_summary(&t.host.dxil)),
+                        host_wave_lanes = larp_shader::emit::host_max_wave(),
+                        root = %root_summary(&params),
+                        "host pipeline: refused"
+                    );
                     host.log_messages();
                     return None;
                 }
@@ -1236,6 +1250,75 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// A translated compute shader in short, for a refusal: its size, and from its `PSV0` the
+/// thread group and the wave size it requires (a `WaveSize` outside the host's lanes is
+/// refused by the runtime, E_INVALIDARG; see `larp_shader::emit` `emit_forms`).
+fn compute_summary(dxil: &[u8]) -> String {
+    use larp_shader::{Container, FourCC};
+    let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")));
+    let psv = Container::parse(dxil).ok().and_then(|c| c.part(FourCC::PSV0).map(|p| p.data));
+    // PSV0: the runtime info's size, then the info (`container::psv`): wave lanes min and
+    // max at bytes 16 and 20, the thread group at 36.
+    let info = psv.and_then(|d| d.get(4..4 + u32_at(d, 0)? as usize));
+    let Some(info) = info.filter(|i| i.len() >= 48) else {
+        return format!("{} bytes, no PSV0", dxil.len());
+    };
+    let threads = [36, 40, 44].map(|at| u32_at(info, at).unwrap_or(0));
+    let wave = match (u32_at(info, 16), u32_at(info, 20)) {
+        (Some(0), Some(u32::MAX)) => "any".to_owned(),
+        (Some(min), Some(max)) if min == max => min.to_string(),
+        (min, max) => format!("{min:?}..{max:?}"),
+    };
+    format!("{} bytes, numthreads {threads:?}, wave size {wave}", dxil.len())
+}
+
+/// A root signature's parameters in short, for a refusal: per parameter its kind, register and
+/// space (tables: their ranges).
+fn root_summary(params: &[D3D12_ROOT_PARAMETER1]) -> String {
+    let parts: Vec<String> = params
+        .iter()
+        .map(|p| {
+            // SAFETY: the union member read is the one the parameter's type names, set where
+            // the parameter was made; a table's ranges are alive until the root signature is.
+            unsafe {
+                match p.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                        let c = p.Anonymous.Constants;
+                        format!("{}x32 b{} space{}", c.Num32BitValues, c.ShaderRegister, c.RegisterSpace)
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                        let t = p.Anonymous.DescriptorTable;
+                        let ranges = std::slice::from_raw_parts(t.pDescriptorRanges, t.NumDescriptorRanges as usize);
+                        let ranges: Vec<String> = ranges
+                            .iter()
+                            .map(|r| {
+                                let kind = match r.RangeType {
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t",
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u",
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_CBV => "b",
+                                    _ => "s",
+                                };
+                                format!("{kind}{} space{} x{}", r.BaseShaderRegister, r.RegisterSpace, r.NumDescriptors)
+                            })
+                            .collect();
+                        format!("table[{}]", ranges.join(" "))
+                    }
+                    kind => {
+                        let d = p.Anonymous.Descriptor;
+                        let kind = match kind {
+                            D3D12_ROOT_PARAMETER_TYPE_CBV => "CBV b",
+                            D3D12_ROOT_PARAMETER_TYPE_SRV => "SRV t",
+                            _ => "UAV u",
+                        };
+                        format!("{kind}{} space{}", d.ShaderRegister, d.RegisterSpace)
+                    }
+                }
+            }
+        })
+        .collect();
+    format!("{} parameters: {}", params.len(), parts.join(", "))
 }
 
 /// The bytes of shader code (none for an absent stage).

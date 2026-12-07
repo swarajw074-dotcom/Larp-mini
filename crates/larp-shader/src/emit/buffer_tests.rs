@@ -367,6 +367,39 @@ mod gpu {
         }
     }
 
+    /// The scalar UINT table view (`by_hash::Lowering::uint_buffer`, issue #368: two of the
+    /// three compute pipelines an RTX 5070 Ti refused carry it) makes a compute pipeline the
+    /// runtime takes, on the hardware adapter and on WARP, as does its float neighbour.
+    #[test]
+    fn scalar_uint_table_uav_pipeline_is_accepted() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _lowering = enter_lowering(Lowering { uint_buffer: Some((4, 480)), ..Lowering::default() });
+        let mut made = 0;
+        for dword in [480u32, 484] {
+            let mut body = vec![vop1(0x001, 5, 128)]; // element 0
+            let mut descriptor = s_load_dwordx4(12, 4);
+            descriptor[1] |= dword * 4;
+            body.extend(descriptor);
+            body.extend(mubuf(0x07, 1, 5, 12, true, 0));
+            body.extend(mubuf(0x00, 0, 5, 12, true, 0));
+            let shader = build_cs_with_table_entry(&body, false, Some(480), |_| {});
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let host = match device(warp) {
+                    Ok(host) => host,
+                    Err(e) => {
+                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                        continue;
+                    }
+                };
+                host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{label}, table dword {dword}: {e}"));
+                made += 1;
+            }
+        }
+        assert!(made > 0, "no SM 6.6 device");
+    }
+
     /// One GPU test at a time (several at once on WARP have hung or
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -138,6 +138,13 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The translator's rules by hash that apply to it (`larp_shader::emit::rule_names`), for
+    /// logs: "none" where none does.
+    pub(crate) fn rules_named(&self) -> String {
+        let names = larp_shader::emit::rule_names(&self.container);
+        if names.is_empty() { "none".to_owned() } else { names.join(",") }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -580,6 +587,15 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// A title pipeline's shaders as logged (`compute 0123456789abcdef`), for a line about its
+/// draws or dispatches.
+pub(crate) fn shaders_named(this: This) -> String {
+    if this.is_null() {
+        return "none".to_owned();
+    }
+    format!("{:?}", pipeline(this).shaders)
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -596,6 +612,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// The line of title threads' waits for pipelines since the last one
+/// (`make::wait_line`), behind the frame line.
+pub(crate) fn wait_line() {
+    make::wait_line();
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the

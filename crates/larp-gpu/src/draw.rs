@@ -3944,7 +3944,8 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
-                "dispatch: dropped, no host pipeline"
+                shaders = %crate::pipeline::shaders_named(self.pipeline as This),
+                "dispatch: dropped, no host pipeline (its \"host pipeline: refused\" line says why; logged for the first only)"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]

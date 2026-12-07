@@ -1178,6 +1178,85 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
     }
 }
 
+/// Buffer views whose host copy is a window of title memory outside
+/// buffers that reaches a taken buffer ([`view_over_taken`]), since the
+/// start, by [`over_taken`]'s kind: those whose own bytes lie partly in
+/// one ([`OWN_BYTES_TAKEN`]), and those whose buffer alone reaches one
+/// ([`BUFFER_ALONE_TAKEN`]).
+pub(crate) static VIEWS_OVER_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A kind of [`VIEWS_OVER_TAKEN`]: the view reads bytes of a taken buffer.
+pub(crate) const OWN_BYTES_TAKEN: usize = 0;
+/// A kind of [`VIEWS_OVER_TAKEN`]: only the memory the view was found by
+/// (the whole buffer it is of) reaches a taken buffer; the view's own
+/// bytes lie outside every one.
+pub(crate) const BUFFER_ALONE_TAKEN: usize = 1;
+
+/// Of a buffer view that reads `[at, at + len)` and whose host copy was
+/// found by `[by, by + by_len)` (the whole buffer it is of, or its own
+/// bytes): [`OWN_BYTES_TAKEN`] if its own bytes meet a taken buffer,
+/// [`BUFFER_ALONE_TAKEN`] if only the memory it was found by does, `None`
+/// if neither does.
+pub(crate) fn over_taken(at: usize, len: usize, by: usize, by_len: usize) -> Option<usize> {
+    if touches_taken(at, len) {
+        Some(OWN_BYTES_TAKEN)
+    } else if touches_taken(by, by_len) {
+        Some(BUFFER_ALONE_TAKEN)
+    } else {
+        None
+    }
+}
+
+/// A buffer view whose host copy is a window of title memory outside
+/// buffers, found by `[by, by + by_len)`, that reaches a taken buffer
+/// ([`over_taken`]'s `kind`); the view reads `[at, at + len)` and is
+/// `what` (its description, made only when the line is said).
+///
+/// The window error ([`ask_reaches_taken`]) names the memory asked for and
+/// the line of the layer that asked, never the view, and the same view is
+/// asked about by every sweep of its heap; this line says which view it is
+/// and whether its own bytes read the taken buffer (title memory's bytes
+/// there, not what the GPU holds: said as an error) or only the buffer it
+/// is of reaches one (its reads are as right as any window's: said as a
+/// warning). Each kind's first [`SAID_EACH`], then each that doubles its
+/// count.
+#[cold]
+pub(crate) fn view_over_taken(kind: usize, at: usize, len: usize, by: usize, by_len: usize, what: impl FnOnce() -> String) {
+    let Some(counter) = VIEWS_OVER_TAKEN.get(kind) else { return };
+    let nth = counter.fetch_add(1, Relaxed) + 1;
+    if nth > SAID_EACH && !nth.is_power_of_two() {
+        return;
+    }
+    let (view, frame, buffers) = (what(), crate::frame::current(), taken_met(by, by_len));
+    if kind == OWN_BYTES_TAKEN {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len,
+            found_by = format_args!("{by:#x}+{by_len:#x}"),
+            nth,
+            frame,
+            buffers = %buffers,
+            view = %view,
+            "memory the GPU owns: a buffer view whose host copy is a window of title memory outside buffers \
+             reads bytes of a buffer the GPU owns: title memory's bytes there, not what the GPU holds (the \
+             first 16 said, then each that doubles the count)"
+        );
+    } else {
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len,
+            found_by = format_args!("{by:#x}+{by_len:#x}"),
+            nth,
+            frame,
+            buffers = %buffers,
+            view = %view,
+            "memory the GPU owns: a buffer view whose host copy is a window of title memory outside buffers \
+             is of a buffer that reaches into a buffer the GPU owns; its own bytes lie outside it (the first \
+             16 said, then each that doubles the count)"
+        );
+    }
+}
+
 /// Reads of title memory inside taken buffers by the layer
 /// (`crate::host::copy_mapped`, `read_into`): bytes the GPU no longer keeps
 /// there, read all the same by a reader with no path to the card. Since the
@@ -1410,6 +1489,26 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The play run's case (#368): placed views found by their whole buffer
+    /// (0x17873c000+270000) that runs past the end of a taken buffer
+    /// (0x178721f00+0x58980). A view of that buffer whose own bytes lie past
+    /// the taken one reads none of it; one whose bytes lie inside it does.
+    /// Placed far from other tests' addresses.
+    #[test]
+    fn a_view_is_told_apart_from_the_buffer_it_was_found_by() {
+        const BASE: usize = 0x7d00_0000_0000;
+        let taken = BASE + 0x1_7872_1f00;
+        assert!(take(taken, 0x58980));
+        let by = BASE + 0x1_7873_c000;
+        let past = taken + 0x58980 + 0x100;
+        assert_eq!(over_taken(past, 0x200, by, 270_000), Some(BUFFER_ALONE_TAKEN));
+        assert_eq!(over_taken(by, 0x200, by, 270_000), Some(OWN_BYTES_TAKEN));
+        // Found by its own bytes, outside the taken buffer: nothing to say.
+        assert_eq!(over_taken(past, 0x200, past, 0x200), None);
+        assert!(untake(taken));
+        assert_eq!(over_taken(by, 0x200, by, 270_000), None);
+    }
 
     #[test]
     fn range_set_inline_and_overflow_contains_and_meets() {

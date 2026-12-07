@@ -2325,10 +2325,72 @@ pub(crate) fn buffer_copy_watched(
         && address - base < width.max(1)
         && let Some(shadow) = crate::shadow::found(base, width)
     {
+        if shadow.window() {
+            window_meets_taken(view, (address, len), (base, width));
+        }
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
+    if let Some(((shadow, ..), _)) = &found
+        && shadow.window()
+    {
+        window_meets_taken(view, (address, len), (address, len));
+    }
     Some((found, watch))
+}
+
+/// A buffer view whose host copy is a window of title memory outside
+/// buffers (`crate::shadow`), reading `own` (address, bytes) and found by
+/// `by`: said with its description where that memory reaches a buffer the
+/// GPU owns (`crate::regions::view_over_taken`; the window's own error
+/// names no view).
+fn window_meets_taken(view: &View, own: (u64, u64), by: (u64, u64)) {
+    let (at, len, from, bytes) = (own.0 as usize, own.1 as usize, by.0 as usize, by.1 as usize);
+    if let Some(kind) = crate::regions::over_taken(at, len, from, bytes) {
+        crate::regions::view_over_taken(kind, at, len, from, bytes, || described(view));
+    }
+}
+
+/// A buffer view in words, for a log line: what it is a view of and its
+/// description's fields as the title wrote them.
+fn described(view: &View) -> String {
+    let (what, unordered, words, width): (&str, bool, [u32; 10], Option<u64>) = match view {
+        View::Shader(r, Some(d)) => (
+            "a shader view of a buffer object",
+            false,
+            *d,
+            crate::resource::buffer_bytes(*r as crate::object::This).map(|b| b.1),
+        ),
+        View::Unordered(r, _, Some(d)) => (
+            "an unordered view of a buffer object",
+            true,
+            *d,
+            crate::resource::buffer_bytes(*r as crate::object::This).map(|b| b.1),
+        ),
+        View::Placed(unordered, resource, d) => (
+            if *unordered { "a placed unordered view" } else { "a placed shader view" },
+            *unordered,
+            d[..10].try_into().unwrap_or([0; 10]),
+            Some(u64::from(resource[4]) | u64::from(resource[5]) << 32),
+        ),
+        _ => return format!("{view:?}"),
+    };
+    let (format, first, count, stride, flags) = if unordered {
+        let d = uav_desc(&words);
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { d.Anonymous.Buffer };
+        (d.Format.0, b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0)
+    } else {
+        let d = srv_desc(&words);
+        // SAFETY: a buffer view's union member.
+        let b = unsafe { d.Anonymous.Buffer };
+        (d.Format.0, b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0)
+    };
+    let width = width.map_or_else(|| "unknown".to_owned(), |w| w.to_string());
+    format!(
+        "{what}: format {format}, first element {first}, {count} elements, stride {stride}, flags {flags:#x}, \
+         its buffer {width} bytes"
+    )
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -2878,6 +2940,8 @@ fn buffer_uav(
     let format = desc.Format;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
+    // The title's own elements, for the line of a view left null.
+    let (title_first, title_count) = (buffer.FirstElement, buffer.NumElements);
     let title_raw = format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     let element = if buffer.StructureByteStride > 0 {
         u64::from(buffer.StructureByteStride)
@@ -2933,7 +2997,11 @@ fn buffer_uav(
             stride,
             raw,
             width,
-            "unordered buffer view: the host would refuse it, left null"
+            buffer = format_args!("{address:#x}+{len:#x}"),
+            title_first,
+            title_count,
+            "unordered buffer view: the host would refuse it, left null (said once; a view of no elements is \
+             the title's own, which reads and writes nothing on the console either)"
         );
         return None;
     }
@@ -3945,6 +4013,27 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A placed raw unordered view is said with its own fields and its
+    /// buffer's width (the line that names the view behind a window over a
+    /// buffer the GPU owns, #368). The play run's null view: R32_TYPELESS,
+    /// raw, no elements.
+    #[test]
+    fn a_placed_buffer_view_is_described_with_its_fields() {
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 270_000;
+        let mut desc = [0u32; 16];
+        desc[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        desc[1] = 1;
+        desc[2] = 10_671_456;
+        desc[4] = 0;
+        desc[8] = D3D12_BUFFER_UAV_FLAG_RAW.0 as u32;
+        let said = described(&View::Placed(true, resource, desc));
+        assert!(said.starts_with("a placed unordered view: format 39,"), "{said}");
+        assert!(said.contains("first element 10671456, 0 elements, stride 0, flags 0x1"), "{said}");
+        assert!(said.ends_with("its buffer 270000 bytes"), "{said}");
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
