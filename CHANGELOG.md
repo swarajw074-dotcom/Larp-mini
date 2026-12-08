@@ -3,6 +3,24 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- Under Wine/Proton the host system is named: a `host os` line at start (`Linux 6.12, wayland, Wine 11.0,
+  Proton experimental-11.0-…`), the same line in `zip-logs`' `version.txt`, and a "host" row in the F9 panel.
+  `LARP_PROTON_VERSION` names Proton's release, which its wine does not report. Windows shows `Windows`
+  and no panel row.
+
+### Changed
+- Under Wine/Proton the startup advisor no longer warns about the NVIDIA shader heap and no longer
+  tells to run `nv-profile` from an Administrator PowerShell: that profile is a setting of NVIDIA's Windows
+  driver (D3D12 is vkd3d-proton on the Linux Vulkan driver there). `nv-profile` says so and changes nothing.
+  `LARP_ADVISOR_WINE=1` brings the check back.
+
+### Fixed
+- `zip-logs` under Wine also hides the host user's name in Linux paths (`/home/<user>`, `Z:\home\<user>`,
+  a Wine drive letter mapped to `/home`).
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.
