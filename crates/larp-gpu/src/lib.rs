@@ -31,6 +31,7 @@ mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod vramtrace;
 mod poolheap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
@@ -93,6 +94,7 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
