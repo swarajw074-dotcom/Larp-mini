@@ -56,9 +56,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
-const HEAP: u64 = 128 << 20;
+/// Default heap size and the largest buffer cut from one (larger ones are
+/// committed, as before). A smaller card heap still fits every piece.
+const DEFAULT_HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -79,6 +79,24 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    /// Recurring system-memory uploads and readbacks keep their original
+    /// size. Only the local-VRAM buffer/tile pool is configurable.
+    fn block_bytes(self) -> u64 {
+        if self != Kind::Card {
+            return DEFAULT_HEAP;
+        }
+        static CARD_BLOCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CARD_BLOCK.get_or_init(|| {
+            let bytes = match std::env::var("LARP_CARD_BUFFER_HEAP_MIB").as_deref() {
+                Ok("32") => 32 << 20,
+                Ok("64") => 64 << 20,
+                _ => DEFAULT_HEAP,
+            };
+            tracing::info!(mb = bytes >> 20, "local buffer heaps: block size (LARP_CARD_BUFFER_HEAP_MIB)");
+            bytes
+        })
+    }
+
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
@@ -87,6 +105,7 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    bytes: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +114,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.bytes
     }
 }
 
@@ -130,7 +149,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
+/// that a creation (a driver call for the whole block) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
@@ -142,17 +161,33 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        let fullest = pool
+        static BEST_FIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let best_fit = kind == Kind::Card && *BEST_FIT.get_or_init(|| {
+            let on = std::env::var_os("LARP_LOCAL_HEAP_BEST_FIT").is_some_and(|s| s == "1");
+            if on {
+                tracing::info!("local buffer heaps: use best fit (LARP_LOCAL_HEAP_BEST_FIT)");
+            }
+            on
+        });
+        let choice = pool
             .heaps
             .iter()
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                if h.free_bytes < len {
+                    return None;
+                }
+                let mut fitting = h.free.iter().filter(|&(_, &n)| n >= len);
+                let (&at, &n) = if best_fit {
+                    fitting.min_by_key(|&(&at, &n)| (n, at))?
+                } else {
+                    fitting.next()?
+                };
                 Some((h.free_bytes, i, at, n))
             })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+            .min_by_key(|&(free, i, at, n)| (if best_fit { n } else { free }, free, i, at));
+        if let Some((_, i, at, n)) = choice
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
@@ -166,8 +201,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let block_bytes = kind.block_bytes();
+    debug_assert!(block_bytes >= len);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: block_bytes,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,14 +231,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", block_bytes);
+    crate::hostmem::heap_of_pieces(kind.place(), block_bytes);
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if block_bytes > len {
+        free.insert(len, block_bytes - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), bytes: block_bytes, free, free_bytes: block_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -254,7 +291,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.bytes);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
