@@ -26,10 +26,12 @@ use crate::{HleExport, HleModule};
 
 pub mod mnk;
 pub mod mouse;
+mod pclayout;
 mod playstation;
 mod script;
 mod sdl;
 mod stats;
+mod prompt_input;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -145,12 +147,17 @@ struct Packets {
     /// Per slot, what was down when last read: XInput's button bits, and
     /// above them the two triggers past half way.
     down: [u32; PADS],
+    prompt_previous: [PadState; PADS],
 }
 
 impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
-    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
+        if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
+            larp_game::prompts::note_input(style);
+        }
+        self.prompt_previous[slot] = *pad;
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -180,6 +187,7 @@ impl Packets {
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
         self.packet[slot] = None;
+        self.prompt_previous[slot] = PadState::default();
     }
 }
 
@@ -232,6 +240,32 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// With more than one host pad listed, each is given what all of them press
+/// together (buttons added, the stick or trigger pushed furthest): Steam Input and
+/// the like list a virtual copy of the player's pad first, and a title that reads
+/// its first pad then never hears the real one in the next slot. The title has one
+/// player. `LARP_PAD_MERGE=0` keeps the pads apart.
+fn merge_pads(mut pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_PAD_MERGE").is_some_and(|v| v == "0"));
+    if *OFF || pads.iter().flatten().count() < 2 {
+        return pads;
+    }
+    let further = |a: f32, b: f32| if b.abs() > a.abs() { b } else { a };
+    let all = pads.iter().flatten().fold(PadState::default(), |m, p| PadState {
+        buttons: m.buttons | p.buttons,
+        left_trigger: further(m.left_trigger, p.left_trigger),
+        right_trigger: further(m.right_trigger, p.right_trigger),
+        left_x: further(m.left_x, p.left_x),
+        left_y: further(m.left_y, p.left_y),
+        right_x: further(m.right_x, p.right_x),
+        right_y: further(m.right_y, p.right_y),
+    });
+    for pad in pads.iter_mut().flatten() {
+        *pad = all;
+    }
+    pads
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -673,6 +707,7 @@ impl Hub {
             }
             let typed = Instant::now();
             let keys = source.keys();
+            prompt_input::keys(&keys);
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
@@ -740,6 +775,7 @@ impl State {
         } else {
             fallback(&keys)
         };
+        let pads = merge_pads(pads);
         for (slot, pad) in pads.into_iter().enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1520,7 +1556,7 @@ mod host {
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                    self.packets.read(slot, state.dwPacketNumber, down, &pad, larp_game::prompts::InputStyle::Xbox);
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);
@@ -1564,14 +1600,30 @@ mod host {
     pub(super) fn keys() -> Vec<KeyState> {
         let mut down = Vec::new();
         if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            let held: Vec<u8> = (0x08..=0xFE_u8)
+            // Left/right modifier keys only, as devices report them. Mouse 4
+            // and 5 (0x05, 0x06) are read so bindings.ini can bind them
+            // (LARP_MOUSE_SIDE_KEYS=0: not read); the other mouse buttons
+            // (0x01-0x04) stay the seat's.
+            let side: &[u8] = if std::env::var("LARP_MOUSE_SIDE_KEYS").is_ok_and(|v| v == "0") {
+                &[]
+            } else {
+                &[0x05, 0x06]
+            };
+            let held: Vec<u8> = side
+                .iter()
+                .copied()
+                .chain(0x08..=0xFE_u8)
                 .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
                 // SAFETY: plain queries.
                 .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                 .collect();
             down.extend(held);
+        }
+        // The mouse wheel as `WheelUp` / `WheelDown` (`super::mnk::wheel_key`).
+        if let Some(vk) = super::mnk::wheel_key(focused()) {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
         }
         down.into_iter()
             .map(|vk| KeyState {
@@ -1586,7 +1638,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -1667,5 +1719,31 @@ mod menu_share {
             return 0;
         }
         MENU_BUTTONS
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn two_listed_pads_each_get_what_both_press() {
+        let idle = PadState::default();
+        let real = PadState { buttons: A, left_x: 0.8, right_trigger: 1.0, ..PadState::default() };
+        let mut pads = [None; PADS];
+        pads[0] = Some(idle);
+        pads[1] = Some(real);
+        let merged = merge_pads(pads);
+        for pad in merged.iter().take(2) {
+            let pad = pad.expect("still connected");
+            assert_eq!(pad.buttons, A);
+            assert_eq!(pad.left_x, 0.8);
+            assert_eq!(pad.right_trigger, 1.0);
+        }
+        assert!(merged[2..].iter().all(Option::is_none));
+        // One pad: left as it is.
+        let mut one = [None; PADS];
+        one[0] = Some(real);
+        assert_eq!(merge_pads(one)[0].unwrap().buttons, A);
     }
 }

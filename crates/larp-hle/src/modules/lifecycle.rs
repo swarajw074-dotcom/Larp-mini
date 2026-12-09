@@ -171,6 +171,33 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    // The world map with the mouse (`crate::mapmouse`) sees the mouse's
+    // messages; the wheel zooms the map while it is open and is the
+    // `WheelUp` / `WheelDown` keys elsewhere. The title still gets them.
+    if matches!(
+        message,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    ) {
+        crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+        crate::menupointer::on_message(hwnd, message, wparam, lparam);
+    } else if message == wm::WM_KILLFOCUS {
+        crate::mapmouse::on_focus_lost();
+    }
+    // The menu pointer steps the focused list itself: no wheel keys then.
+    if message == wm::WM_MOUSEWHEEL {
+        crate::menupointer::wheel_seen();
+    }
+    if message == wm::WM_MOUSEWHEEL && !crate::mapmouse::is_map_active() && !crate::menupointer::wants_clicks() {
+        mnk::wheel_moved((wparam >> 16) as u16 as i16);
+    }
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
             mnk::on_raw_input(lparam);
@@ -179,7 +206,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
             // SAFETY: plain cursor calls on the window's thread.
             unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
+                wm::SetCursor(if mnk::cursor_hidden() {
                     std::ptr::null_mut()
                 } else {
                     wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
@@ -192,6 +219,9 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             if mnk::on_button(message) {
                 return Some(0);
             }
+        }
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            mnk::on_xbutton((wparam >> 16) as u16, message == wm::WM_XBUTTONDOWN);
         }
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
         wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),

@@ -130,11 +130,16 @@ pub fn run(
     // The settings file first: mouse and keyboard is a setting of the title's (`darner_mouse`,
     // the launcher's Controls tab and F10), and `auto` asks whether it is on.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    larp_hle::modules::gameinput::mnk::load_bindings(&larp_hle::runtime::title().settings_file());
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
         if let Some(keys) = larp_hle::modules::gameinput::mnk::prompt_keys() {
             larp_game::prompts::use_bound_keys(keys);
+        }
+        // The PC layout names other keys on a menu (Enter, Esc, Q and E for the tabs).
+        if let Some(keys) = larp_hle::modules::gameinput::mnk::menu_prompt_keys() {
+            larp_game::prompts::use_menu_keys(keys);
         }
         larp_game::prompts::use_printed_letters(
             larp_hle::modules::gameinput::mnk::printed_letters(),
@@ -151,15 +156,28 @@ pub fn run(
             }
             _ => None,
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        use larp_game::prompts::{self, Style};
+        let dynamic = matches!(env_lc.as_deref(), Some("last_used" | "auto") | None);
+        if let Some(b) = build {
+            let (styles,pick): (Vec<Style>,prompts::hook::Pick) = if dynamic {
+                prompts::follow_input(style);
+                if prompts::has_menu_keys() {
+                    // Key caps switch to the menu's while one is open.
+                    let pick: prompts::hook::Pick = Box::new(|| match prompts::input_style() {
+                        Some(Style::KeyCaps) if larp_hle::modules::gameinput::mnk::in_menu() => Some(Style::KeyCapsMenu),
+                        other => other,
+                    });
+                    (vec![Style::KeyCaps,Style::PlayStation,Style::KeyCapsMenu],pick)
+                } else {
+                    (vec![Style::KeyCaps,Style::PlayStation],Box::new(prompts::input_style))
+                }
+            } else {
+                (style.into_iter().collect(),Box::new(move || style))
             };
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+            if !styles.is_empty() {
+                match unsafe { prompts::hook::install(&image,b.key_prompts,styles,pick) } {
+                    Ok(()) => println!("prompts        native UI hook placed (live={dynamic})"),
+                    Err(error) => println!("prompts        hook refused: {error}"),
                 }
             }
         }
@@ -179,6 +197,10 @@ pub fn run(
             matches!(console, Console::SeriesS),
             res,
         );
+    }
+    // Test-run lines (`display_menu.txt`), written by a host thread.
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("logs"))) {
+        larp_hle::hostlog::start(dir);
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -209,6 +231,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::display_menu::install(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -221,6 +244,14 @@ pub fn run(
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // The world map with the mouse (with mouse and keyboard on; `LARP_MAP_MOUSE=0` leaves it out).
+    // SAFETY: as above.
+    unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The mouse on the menus' items (`larp_hle::menupointer`, by nicolasferreiraxn for
+    // larpcity/larp: hover, click, wheel, values, tab bars; `LARP_MENU_POINTER=0` leaves
+    // it out; build 1.0.2.1's bytes only), after the other hooks on the same vtables.
+    // SAFETY: as above.
+    unsafe { larp_hle::menupointer::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

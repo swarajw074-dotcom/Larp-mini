@@ -266,6 +266,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
+        // A choice by its text, or by its number (`LARP_MNK_LAYOUT=pc`,
+        // `LARP_MOUSE_INVERT_Y=1`).
+        Target::Mnk(_) => {
+            let t = text.trim();
+            s.choices
+                .iter()
+                .find(|c| c.text.eq_ignore_ascii_case(t))
+                .or_else(|| t.parse::<f64>().ok().and_then(|v| s.choices.iter().find(|c| c.value == v)))
+                .map(|c| c.value)
+        }
         Target::TextureDetail | Target::FirstPerson | Target::DarnerMouse => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
@@ -315,6 +325,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::Mnk(knob) => crate::modules::gameinput::mnk::set_knob(knob, value),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -327,7 +338,7 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-fn display_choice(target: Target, text: &str) -> String {
+pub fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -367,7 +378,12 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::Language
+        | Target::FirstPerson
+        | Target::DarnerMouse
+        | Target::Mnk(_)
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -539,6 +555,46 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     }
 }
 
+/// Number of selectable values for `key` (`0` = default, `1..=choices.len()`
+/// = explicit choices), or `None` if `key` is unknown.
+pub fn setting_choice_count(key: &str) -> Option<usize> {
+    let def = SETTINGS.iter().find(|s| s.key == key)?;
+    Some(def.choices.len() + 1)
+}
+
+/// Current selected choice index for `key` (`0` = default, `1..=len` = explicit
+/// choice), or `None` if settings are not loaded or `key` is unknown.
+pub fn get_setting_choice(key: &str) -> Option<usize> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    let opt = s.opts.iter().find(|o| o.def.key == key)?;
+    Some(match opt.wanted {
+        None => 0,
+        Some(i) => i + 1,
+    })
+}
+
+/// Applies and persists a choice index (`0` = default, `1..=len` = explicit
+/// choice) for `key` through the existing `settings.ini` persistence and live
+/// apply path. Returns `false` if `key` is unknown, settings are not loaded,
+/// or `idx` is out of range.
+pub fn set_setting_choice(key: &str, idx: usize) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    let Some(pos) = s.opts.iter().position(|o| o.def.key == key) else {
+        return false;
+    };
+    let max_idx = s.opts[pos].def.choices.len();
+    if idx > max_idx {
+        return false;
+    }
+    let pick = if idx == 0 { None } else { Some(idx - 1) };
+    menu::change(s, pos, pick);
+    true
+}
+
 /// Diagnostics: what the hooks of the manager's update and of its condition
 /// saw since the last report, so a run's log says whether a change made in
 /// the menu was given, held by a flag of the manager ([`asking`] gives
@@ -682,6 +738,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::Mnk(_)
             | Target::Language => None,
         }
     }
@@ -725,6 +782,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::Mnk(_)
             | Target::Language => {}
         }
     }
@@ -907,6 +965,22 @@ fn thread() -> String {
 mod tests {
     use super::*;
 
+    static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mouse_and_keyboard_knobs_take_their_choices_by_text_or_number() {
+        let def = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
+        let v = |key: &str, text: &str| parse(def(key), text).map(|p| p.map(|i| def(key).choices[i].value));
+        assert_eq!(v("mnk_layout", "pc"), Some(Some(1.0)));
+        assert_eq!(v("mnk_layout", "Darner"), Some(Some(0.0)));
+        assert_eq!(v("mouse_invert_y", "1"), Some(Some(1.0)));
+        assert_eq!(v("mouse_camera", "stick"), Some(Some(0.0)));
+        assert_eq!(v("mouse_sensitivity", "10"), Some(Some(1.0)));
+        assert_eq!(v("mouse_sensitivity", "20"), Some(Some(4.046)));
+        assert_eq!(v("mouse_sensitivity", "default"), Some(None));
+        assert_eq!(v("mouse_sensitivity", "21"), None);
+    }
+
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
         // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
@@ -930,5 +1004,71 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn setting_choice_round_trips_and_persists_to_file() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "larp-settings-choice-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.key == "motion_blur")
+            .expect("motion_blur exists");
+        assert_eq!(super::setting_choice_count("motion_blur"), Some(def.choices.len() + 1));
+        assert_eq!(super::setting_choice_count("no_such_setting"), None);
+
+        *state() = Some(State {
+            path: path.clone(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        });
+
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        // Index 1 = "off", index 2 = "on", index 3 = out of range.
+        assert!(super::set_setting_choice("motion_blur", 1));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
+        assert!(!super::set_setting_choice("motion_blur", def.choices.len() + 1));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
+
+        // Verify persisted on disk and reloads to the same value.
+        let disk = std::fs::read_to_string(&path).expect("settings.ini written");
+        let parsed = file::File::parse(&disk);
+        let val = parsed
+            .entries()
+            .find(|e| e.key == "motion_blur")
+            .map(|e| e.value);
+        assert_eq!(val, Some("off"));
+
+        // Reset back to default (0) and confirm persistence updates.
+        assert!(super::set_setting_choice("motion_blur", 0));
+        assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        let disk2 = std::fs::read_to_string(&path).expect("settings.ini rewritten");
+        let parsed2 = file::File::parse(&disk2);
+        let val2 = parsed2
+            .entries()
+            .find(|e| e.key == "motion_blur")
+            .map(|e| e.value);
+        assert_eq!(val2, Some("default"));
+
+        let _ = state().take();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
