@@ -13194,7 +13194,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        crate::overlay::perf::second(Some(card_clock_line(frames, ms)), copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -14699,13 +14699,39 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     Ok(HWND(hwnd as *mut _))
 }
 
+/// Callback installed by the runtime (`larp-hle`) to observe and optionally
+/// consume Win32 messages delivered to the host presenter window.
+pub type WindowMessageHandler = fn(*mut std::ffi::c_void, u32, usize, isize) -> bool;
+
+static ON_PRESENTER_MESSAGE: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+fn decode_presenter_message_handler(raw: *mut ()) -> Option<WindowMessageHandler> {
+    // SAFETY: `ON_PRESENTER_MESSAGE` only stores null or a `WindowMessageHandler`.
+    (!raw.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), WindowMessageHandler>(raw) })
+}
+
+/// Installs (or clears) the presenter window message handler, returning the previous one.
+pub fn on_presenter_message(handler: Option<WindowMessageHandler>) -> Option<WindowMessageHandler> {
+    let next = handler.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    decode_presenter_message_handler(ON_PRESENTER_MESSAGE.swap(next, Ordering::AcqRel))
+}
+
+/// Gives a presenter window message to the installed handler; true if it consumed it.
+pub fn dispatch_presenter_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    decode_presenter_message_handler(ON_PRESENTER_MESSAGE.load(Ordering::Acquire))
+        .is_some_and(|handler| handler(hwnd, message, wparam, lparam))
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+    if alt_enter(hwnd.0, message, wparam.0, lparam.0)
+        || dispatch_presenter_message(hwnd.0, message, wparam.0, lparam.0)
+    {
         return LRESULT(0);
     }
     // SAFETY: the default handling for our window.
