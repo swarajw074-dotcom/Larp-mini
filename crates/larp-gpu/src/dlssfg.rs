@@ -945,10 +945,208 @@ impl Drop for NgxFeature {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Shown {
     Generated(usize),
     Kept,
+}
+
+/// Each deadline names the textures filled by that title frame, including its UI.
+struct Sample<T> {
+    at: Instant,
+    frame: u64,
+    phase: Shown,
+    pictures: Arc<T>,
+}
+
+impl<T> Sample<T> {
+    fn new(at: Instant, frame: u64, phase: Shown, pictures: &Arc<T>) -> Self {
+        Self { at, frame, phase, pictures: Arc::clone(pictures) }
+    }
+}
+
+fn take_due<T>(waiting: &mut VecDeque<Sample<T>>, now: Instant) -> Option<(Sample<T>, u64)> {
+    let mut skipped = 0;
+    while waiting.front().is_some_and(|s| s.at <= now) {
+        let sample = waiting.pop_front()?;
+        if sample.phase == Shown::Kept || waiting.front().is_none_or(|next| next.at > now) {
+            return Some((sample, skipped));
+        }
+        skipped += 1;
+    }
+    None
+}
+
+fn keep_originals<T>(waiting: &mut VecDeque<Sample<T>>, now: Instant) -> usize {
+    let before = waiting.len();
+    waiting.retain_mut(|sample| {
+        if sample.phase == Shown::Kept {
+            sample.at = now;
+            true
+        } else {
+            false
+        }
+    });
+    before - waiting.len()
+}
+
+/// Schedule a four-picture DLSS batch behind the previous original. Allow its
+/// remaining interpolations to use their existing deadlines for up to one more
+/// slot. Under sustained overload, keep the originals in order and shed stale
+/// interpolations. The pool bounds the number of outstanding originals.
+fn dlss_handoff<T>(
+    waiting: &mut VecDeque<Sample<T>>,
+    now: Instant,
+    last_show: Option<Instant>,
+    step: Duration,
+) -> (Instant, usize) {
+    let earliest = last_show.map_or(now, |last| now.max(last + step));
+    let Some(tail) = waiting.back() else { return (earliest, 0) };
+    let frame = tail.frame;
+    let kept_at = tail.at.min(now + step).max(earliest);
+    if waiting.front().is_some_and(|s| s.frame != frame) {
+        let dropped = keep_originals(waiting, now);
+        let mut next = earliest;
+        for original in waiting {
+            original.at = next;
+            next += step;
+        }
+        return (next, dropped);
+    }
+
+    let before = waiting.len();
+    waiting.retain_mut(|sample| {
+        if sample.phase == Shown::Kept {
+            sample.at = kept_at;
+            true
+        } else {
+            // Multiple expired phases can now be due at the same time. The
+            // pacer selects the newest due one before issuing a single Present.
+            sample.at = sample.at.max(earliest);
+            sample.at + step / 2 <= kept_at
+        }
+    });
+    (kept_at + step, before - waiting.len())
+}
+
+/// Rotate to a writable picture set. The queue and in-flight command
+/// lists hold strong references until their pictures can safely be reused.
+fn select_writable<T>(current: &mut Option<Arc<T>>, spare: &mut [Option<Arc<T>>; 2]) -> bool {
+    let free = |p: &Option<Arc<T>>| p.as_ref().is_none_or(|p| Arc::strong_count(p) == 1);
+    if free(current) { return true; }
+    let Some(slot) = spare.iter_mut().find(|p| free(p)) else { return false };
+    std::mem::swap(current, slot);
+    true
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn early_title_arrival_preserves_a_displayable_interpolation_and_spaces_the_batches() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let step = Duration::from_millis(7);
+        let mut q = VecDeque::new();
+        let previous = Arc::new(1);
+        let next = Arc::new(2);
+        q.push_back(Sample::new(at(14), 1, Shown::Generated(2), &previous));
+        q.push_back(Sample::new(at(21), 1, Shown::Kept, &previous));
+
+        let (first, dropped) = dlss_handoff(&mut q, at(14), Some(at(7)), step);
+        assert_eq!((first, dropped), (at(28), 0));
+        q.push_back(Sample::new(first, 2, Shown::Generated(0), &next));
+        for (ms, frame, phase) in [(14, 1, Shown::Generated(2)), (21, 1, Shown::Kept),
+                                   (28, 2, Shown::Generated(0))] {
+            assert!(take_due(&mut q, at(ms - 1)).is_none());
+            let (sample, skipped) = take_due(&mut q, at(ms)).unwrap();
+            assert_eq!((sample.frame, *sample.pictures, sample.phase, skipped), (frame, frame, phase, 0));
+        }
+    }
+
+    #[test]
+    fn overloaded_handoff_bounds_the_tail_and_keeps_originals_in_order() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let step = Duration::from_millis(7);
+        let mut q = VecDeque::new();
+        for (i, phase) in [Shown::Generated(0), Shown::Generated(1), Shown::Generated(2), Shown::Kept]
+            .into_iter().enumerate()
+        {
+            q.push_back(Sample::new(at(10 + 7 * i as u64), 1, phase, &Arc::new(1)));
+        }
+        let (first, skipped) = dlss_handoff(&mut q, at(10), None, step);
+        assert_eq!((first, skipped), (at(24), 2));
+        q.push_back(Sample::new(first, 2, Shown::Generated(0), &Arc::new(2)));
+        q.push_back(Sample::new(first + step * 3, 2, Shown::Kept, &Arc::new(2)));
+        let (first, skipped) = dlss_handoff(&mut q, at(13), Some(at(10)), step);
+        assert_eq!((first, skipped), (at(31), 2));
+        for (ms, frame) in [(17, 1), (24, 2)] {
+            let (sample, skipped) = take_due(&mut q, at(ms)).unwrap();
+            assert_eq!((sample.frame, sample.phase, skipped), (frame, Shown::Kept, 0));
+        }
+        assert_eq!(dlss_handoff(&mut q, at(26), Some(at(24)), step), (at(31), 0));
+        assert_eq!(dlss_handoff(&mut q, at(50), Some(at(24)), step), (at(50), 0));
+    }
+
+    #[test]
+    fn alternating_title_times_do_not_bunch_present_deadlines() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut interval = Duration::from_micros(33_333);
+        let mut q = VecDeque::<Sample<u64>>::new();
+        let mut shown = Vec::<Instant>::new();
+        let mut originals = Vec::new();
+        for frame in 0..=180 {
+            // The final iteration only drains the last batch. Assume each
+            // picture is ready at its deadline; this isolates queue policy.
+            let elapsed = Duration::from_millis(match frame {
+                180 => 100,
+                n if n % 2 == 1 => 18,
+                _ => 38,
+            });
+            if frame != 0 {
+                now += elapsed;
+                interval = (interval + elapsed) / 2;
+            }
+            while let Some(at) = q.front().map(|s| s.at).filter(|at| *at < now) {
+                let (sample, skipped) = take_due(&mut q, at).unwrap();
+                assert_eq!(skipped, 0);
+                assert_eq!(sample.frame, *sample.pictures);
+                shown.push(at);
+                if sample.phase == Shown::Kept { originals.push(sample.frame); }
+            }
+            if frame == 180 { break; }
+            let step = interval / 4;
+            let (first, dropped) = dlss_handoff(&mut q, now, shown.last().copied(), step);
+            assert_eq!(dropped, 0);
+            let pictures = Arc::new(frame);
+            let phases = [Shown::Generated(0), Shown::Generated(1), Shown::Generated(2), Shown::Kept];
+            for (slot, phase) in phases.into_iter().enumerate() {
+                q.push_back(Sample::new(first + step * slot as u32, frame, phase, &pictures));
+            }
+        }
+        assert_eq!(originals, (0..180).collect::<Vec<_>>());
+        assert_eq!(shown.len(), 720);
+        let mut gaps: Vec<_> = shown.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.sort_unstable();
+        assert!(gaps[0] >= Duration::from_millis(1));
+        assert!(gaps[(gaps.len() * 99).div_ceil(100) - 1] < Duration::from_millis(10));
+    }
+
+    #[test]
+    fn retained_picture_sets_cannot_be_overwritten() {
+        let held = [Arc::new(1), Arc::new(2), Arc::new(3)];
+        let mut current = Some(held[0].clone());
+        let mut spare = [Some(held[1].clone()), Some(held[2].clone())];
+        assert!(!select_writable(&mut current, &mut spare));
+        let [a, b, c] = held;
+        drop(b);
+        assert!(select_writable(&mut current, &mut spare));
+        assert_eq!(current.as_deref(), Some(&2));
+        assert_eq!((*a, *c), (1, 3));
+    }
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -963,13 +1161,17 @@ struct Presenting {
     lists: Vec<OwnList>,
     stamps: Option<Stamps>,
     pictures: Option<Arc<Pictures>>,
+    // At most three title frames own picture sets during a 4x handoff.
+    spare: [Option<Arc<Pictures>>; 2],
+    // When the pacer started submitting the most recent picture.
+    last_show: Option<Instant>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
-    /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    /// The pictures still to show, in display order, with their deadlines.
+    waiting: VecDeque<Sample<Pictures>>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1022,6 +1224,8 @@ impl Presenting {
             lists: Vec::new(),
             stamps: Stamps::new(host),
             pictures: None,
+            spare: [None, None],
+            last_show: None,
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -1036,14 +1240,19 @@ impl Presenting {
         })
     }
 
+    fn reclaim_finished(&mut self) -> u64 {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        self.retiring.retain(|(value, _)| *value > finished);
+        finished
+    }
+
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, kind: usize, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let finished = self.reclaim_finished();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1125,9 +1334,10 @@ impl Presenting {
         &mut self,
         host: &Host,
         shown: Shown,
+        pictures: Arc<Pictures>,
         proxy_ui: Option<crate::fsrfg::PresentUi>,
     ) -> Option<IDXGISwapChain3> {
-        let pictures = self.pictures.clone()?;
+        let started = Instant::now();
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1190,6 +1400,10 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
+        if ran {
+            self.retire(Box::new(pictures));
+            self.last_show = Some(started);
+        }
         if ran && amd_ui {
             crate::fsrfg::set_interface(proxy_ui);
         }
@@ -1208,7 +1422,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture stays, to be shown
     /// first (it is due).
     fn catch_up(&mut self) {
-        self.waiting.retain(|(_, shown)| match shown {
+        self.waiting.retain(|sample| match sample.phase {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
                 false
@@ -1224,6 +1438,7 @@ impl Presenting {
     fn drop_waiting(&mut self) {
         DROPPED.fetch_add(self.waiting.len() as u64, Relaxed);
         self.waiting.clear();
+        self.last_show = None;
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1535,6 +1750,10 @@ fn switch(
     }
     match presenting {
         Some(p) => {
+            if current == 3 && running() == Some(Generator::Dlss) {
+                p.drop_waiting();
+                p.spare = [None, None];
+            }
             if crate::fsrfg::proxy() {
                 p.drop_waiting();
                 p.pause_fsr_proxy();
@@ -1648,11 +1867,14 @@ fn queue_shown(
     let generator = target.0;
     let amd_path = proxy && generator == Generator::Fsr;
     let Some(p) = presenting.as_mut() else { return false };
-    if p.swap_chain != *swap_chain {
+    let paced = generator == Generator::Dlss && each == 3;
+    if p.swap_chain != *swap_chain || p.window != (window, format) {
+        if paced { p.drop_waiting(); }
         p.swap_chain = swap_chain.clone();
     }
-    // What still waits is shown in the window as it was when it was made.
-    p.catch_up();
+    if !paced {
+        p.catch_up();
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -1740,6 +1962,12 @@ fn queue_shown(
         return aside(p, failed);
     }
     let count = if amd_path { 0 } else { each as usize };
+    if paced {
+        p.reclaim_finished();
+        if !select_writable(&mut p.pictures, &mut p.spare) {
+            return aside(p, &STEPPED_ASIDE);
+        }
+    }
     let Some(pictures) = p.pictures_for(size, format, count, over, if amd_path { hudless.as_ref() } else { None }) else {
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
@@ -1750,6 +1978,11 @@ fn queue_shown(
     }
     let proxy_rect_changed = amd_path && p.proxy_rect != Some(rect);
     let reset = p.anew || inputs.reset || p.earlier.is_none() || proxy_rect_changed || (amd_path && feature.is_none());
+    if paced && reset {
+        let dropped = keep_originals(&mut p.waiting, now);
+        DROPPED.fetch_add(dropped as u64, Relaxed);
+        p.last_show = None;
+    }
     let earlier = p.earlier.unwrap_or(view);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -1900,6 +2133,7 @@ fn queue_shown(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
+    let frame = p.sent;
     if feature.is_none() || failure.is_some() {
         if let Some(why) = failure {
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -1921,7 +2155,8 @@ fn queue_shown(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.waiting.push_back((Instant::now(), Shown::Kept));
+        if paced { p.drop_waiting(); }
+        p.waiting.push_back(Sample::new(Instant::now(), frame, Shown::Kept, &pictures));
         drop(presenting);
         WAITING.notify_one();
         return true;
@@ -1939,7 +2174,7 @@ fn queue_shown(
             format,
             viewport: proxy_viewport,
         };
-        let Some(chain) = p.show(host, Shown::Kept, Some(ui)) else {
+        let Some(chain) = p.show(host, Shown::Kept, pictures, Some(ui)) else {
             return aside(p, failed);
         };
         if proxy_rect_changed {
@@ -1947,17 +2182,23 @@ fn queue_shown(
         }
         p.proxy_rect = Some(rect);
         drop(presenting);
-        present_on(&chain);
+        present_on(&chain, 0);
         return true;
     }
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.waiting.push_back((now, Shown::Generated(0)));
     let step = p.interval / (each + 1);
+    let first = if paced && !reset {
+        if !p.waiting.is_empty() { LATE.fetch_add(1, Relaxed); }
+        let (first, dropped) = dlss_handoff(&mut p.waiting, now, p.last_show, step);
+        DROPPED.fetch_add(dropped as u64, Relaxed);
+        first
+    } else {
+        now
+    };
+    p.waiting.push_back(Sample::new(first, frame, Shown::Generated(0), &pictures));
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.waiting.push_back(Sample::new(first + step * k, frame, Shown::Generated(k as usize), &pictures));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back(Sample::new(first + step * each, frame, Shown::Kept, &pictures));
     drop(presenting);
     WAITING.notify_one();
     true
@@ -1970,6 +2211,7 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     p.drop_waiting();
+    p.spare = [None, None];
     p.pause_fsr_proxy();
     p.anew = true;
     p.earlier = None;
@@ -2043,11 +2285,13 @@ fn shown_pacing() {
 
 /// Presents a picture of ours on `swap_chain`, under [`SHOWING`] and not
 /// under [`PRESENTING`].
-fn present_on(swap_chain: &IDXGISwapChain3) {
+fn present_on(swap_chain: &IDXGISwapChain3, sync_interval: u32) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    // DXGI only accepts ALLOW_TEARING at sync interval zero.
+    let flags = if sync_interval == 0 { crate::host::present_flags() } else { Default::default() };
     let started = Instant::now();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    crate::host::presented(unsafe { swap_chain.Present(sync_interval, flags) });
     note_wait(0, started.elapsed());
     PRESENTED.fetch_add(1, Relaxed);
     shown_pacing();
@@ -2059,7 +2303,7 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|sample| sample.at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
@@ -2072,15 +2316,24 @@ fn pacer() {
                     drop(presenting);
                     let showing = held(&SHOWING);
                     let mut presenting = held(&PRESENTING);
-                    let chain = presenting.as_mut().and_then(|p| {
-                        let due = p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now());
-                        let (_, shown) = if due { p.waiting.pop_front()? } else { return None };
+                    let display = presenting.as_mut().and_then(|p| {
+                        let now = Instant::now();
+                        let paced = running() == Some(Generator::Dlss) && generated_each() == 3;
+                        let sample = if paced {
+                            let (sample, skipped) = take_due(&mut p.waiting, now)?;
+                            if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
+                            sample
+                        } else {
+                            if p.waiting.front()?.at > now { return None; }
+                            p.waiting.pop_front()?
+                        };
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown, None)
+                        p.show(host, sample.phase, sample.pictures, None)
+                            .map(|chain| (chain, u32::from(paced)))
                     });
                     drop(presenting);
-                    if let Some(chain) = chain {
-                        present_on(&chain);
+                    if let Some((chain, sync_interval)) = display {
+                        present_on(&chain, sync_interval);
                     }
                     drop(showing);
                     held(&PRESENTING)
